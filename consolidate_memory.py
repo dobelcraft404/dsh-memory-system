@@ -39,6 +39,8 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Iterator
 
+import memory_names as mn
+
 # ---------------------------------------------------------------------------
 # 集中可配置常量（部署时优先改这里，而不是散落在业务代码中）
 # ---------------------------------------------------------------------------
@@ -59,7 +61,7 @@ AUTO_PROMOTE = True
 # 会刷新“最近使用时间”，从而活得久一些（用进废退）。
 MEMORY_DECAY_ENABLED = True
 MEMORY_DECAY_FACTOR = 0.8          # 每周期保留 80%
-MEMORY_DECAY_TTL_DAYS = 30         # 30 天一个周期
+MEMORY_DECAY_TTL_DAYS = 14         # 14 天一个周期（原 30 天，首月几乎不衰减等于没生效）
 LONG_TERM_DEMOTE_BELOW = 0.35      # 长期置信度低于此值 → 降级到中期
 MID_TERM_FORGET_BELOW = 0.20       # 中期置信度低于此值 → 退出索引（文件保留，状态归档）
 MEMORY_ACCESS_RELATIVE = "state/memory_access.json"
@@ -136,8 +138,93 @@ CERTAINTY_WORDS = (
 )
 NEGATION_WORDS = ("不要", "不", "禁止", "不能", "没有", "非")
 
+# 命中这些词说明内容是“关于用户本人/偏好/约定的”，不是技术条目：
+# 即使标题里恰好出现“网络”“Linux”这类词，也一律进 inbox，不判进计算机分类。
+PERSONAL_MARKERS = (
+    "用户偏好",
+    "偏好",
+    "用户画像",
+    "人格",
+    "prompt",
+    "称呼",
+    "叫我",
+    "八字",
+    "学号",
+    "班级",
+    "院系",
+    "学院",
+    "日记",
+    "约定",
+    "雷点",
+    "星座",
+)
+
 # 领域关键词。元组顺序用于同分时的稳定裁决；关键词保留原始大小写，写入 tags 时更好看。
 DOMAIN_KEYWORDS: list[tuple[str, str, tuple[str, ...]]] = [
+    (
+        "computer-science",
+        "software-engineering",
+        (
+            "编译",
+            "编译器",
+            "gcc",
+            "clang",
+            "libclang",
+            "依赖",
+            "包管理",
+            "pip",
+            "npm",
+            "node",
+            "nodejs",
+            "python",
+            "git",
+            "脚本",
+            "源码",
+            "代码",
+            "模块",
+            "重构",
+            "单元测试",
+            "报错",
+            "堆栈",
+            "api",
+            "sdk",
+            "插件",
+            "mcp",
+            "typescript",
+            "javascript",
+            "react",
+            "数据库",
+            "sql",
+            "正则",
+            "检索",
+            "索引",
+            "缓存",
+            "日志",
+            "上下文",
+            "记忆系统",
+        ),
+    ),
+    (
+        "computer-science",
+        "tooling",
+        (
+            "termux",
+            "命令行",
+            "终端",
+            "powershell",
+            "cmd",
+            "wsl",
+            "环境变量",
+            "安装",
+            "卸载",
+            "配置",
+            "路径",
+            "版本",
+            "启动器",
+            "dsh",
+            "deepseek harness",
+        ),
+    ),
     (
         "computer-science",
         "embedded-systems",
@@ -236,6 +323,9 @@ DOMAIN_KEYWORDS: list[tuple[str, str, tuple[str, ...]]] = [
             "统计学",
             "函数",
             "微积分",
+            "高数",
+            "线性代数",
+            "概率论",
             "离散数学",
         ),
     ),
@@ -662,15 +752,28 @@ def domain_keyword_count(haystack: str, keyword: str) -> int:
 
 
 def infer_domain(title: str, tags: list[str], body: str) -> tuple[str, str, str | None]:
-    """按关键词映射推断 domain/subdomain，并返回得分最高的关键词。"""
+    """按关键词映射推断 domain/subdomain，并返回得分最高的关键词。
+
+    只在 title/tags 命中时才认这个分类。正文里的偶然提及（比如讲用户偏好时
+    顺手写了“网络”“HTTPS”）不足以把条目判到计算机分类下——历史上正是这条
+    规则把“八字推算”“院系改名”“人格 prompt”全塞进了
+    computer-science/networking。标题+标签都没命中就按需求约定进 inbox。
+    """
 
     title_text = unicodedata.normalize("NFKC", title).casefold()
     tag_text = unicodedata.normalize("NFKC", " ".join(tags)).casefold()
     body_text = unicodedata.normalize("NFKC", body[:4000]).casefold()
 
+    head_text = f"{title_text} {tag_text}"
+    for marker in PERSONAL_MARKERS:
+        if marker.casefold() in head_text:
+            return "inbox", "unsorted", None
+
     best: tuple[int, int, str, str, str | None] | None = None
+    fallback_keyword: str | None = None
     for order, (domain, subdomain, keywords) in enumerate(DOMAIN_KEYWORDS):
         score = 0
+        head_score = 0
         best_keyword: str | None = None
         best_keyword_score = 0
         for keyword in keywords:
@@ -682,17 +785,21 @@ def infer_domain(title: str, tags: list[str], body: str) -> tuple[str, str, str 
             if keyword_score <= 0:
                 continue
             score += keyword_score
+            head_score += title_count * 3 + tag_count * 2
             candidate_score = keyword_score * 100 + len(keyword)
             if candidate_score > best_keyword_score:
                 best_keyword_score = candidate_score
                 best_keyword = keyword
-        if score <= 0:
+                if fallback_keyword is None and body_count > 0:
+                    fallback_keyword = keyword
+        if score <= 0 or head_score <= 0:
             continue
         candidate = (score, -order, domain, subdomain, best_keyword)
         if best is None or candidate[:2] > best[:2]:
             best = candidate
     if best is None:
-        return "general", "uncategorized", None
+        # 正文提过但标题/标签没提：记录关键词供人眼复核，但分类仍归 inbox。
+        return "inbox", "unsorted", fallback_keyword
     return best[2], best[3], best[4]
 
 
@@ -1263,6 +1370,7 @@ def render_long_term_entry(
         f'domain: {json.dumps(domain, ensure_ascii=False)}\n'
         f'subdomain: {json.dumps(subdomain, ensure_ascii=False)}\n'
         'type: "long-term"\n'
+        f'date: {json.dumps(mn.date_part(timestamp), ensure_ascii=False)}\n'
         f"tags: {tags_json}\n"
         f'summary: {json.dumps(summary, ensure_ascii=False)}\n'
         f'created_at: {json.dumps(timestamp, ensure_ascii=False)}\n'
@@ -1314,7 +1422,8 @@ def promote_candidate(
     entry_id = make_entry_id(now, existing_ids, root)
     title = one_line(candidate.text)[:MAX_TITLE_CHARS]
     summary = one_line(candidate.text)[:MAX_SUMMARY_CHARS]
-    relative = f"long-term/entries/{entry_id}.md"
+    # 文件名呈现记忆内容（摘要），日期固定在 frontmatter 的 date 字段；id 仍是主键。
+    relative = f"long-term/entries/{mn.entry_filename(entry_id, title, summary)}"
     existing_ids.add(entry_id)
     if dry_run:
         LOGGER.info(
@@ -1971,6 +2080,19 @@ def _update_entry_meta(root: Path, relative: str, updates: dict[str, Any], now: 
     if not meta:
         LOGGER.warning("条目缺少 frontmatter，跳过更新：%s", relative)
         return False
+    # 旧条目（v1）没有独立 date 字段：首次改写时从 created_at 补齐，放在固定位置（created_at 前）。
+    if "date" not in meta:
+        fallback_date = mn.date_part(str(meta.get("created_at", ""))) or mn.date_part(isoformat_seconds(now))
+        rebuilt: dict[str, Any] = {}
+        inserted = False
+        for key, value in meta.items():
+            if key == "created_at" and not inserted:
+                rebuilt["date"] = fallback_date
+                inserted = True
+            rebuilt[key] = value
+        if not inserted:
+            rebuilt["date"] = fallback_date
+        meta = rebuilt
     meta.update(updates)
     meta["updated_at"] = isoformat_seconds(now)
     new_text = render_frontmatter(meta) + "\n" + body.strip("\n") + "\n"

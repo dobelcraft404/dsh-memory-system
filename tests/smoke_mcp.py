@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -86,10 +87,7 @@ def check(condition: bool, message: str) -> None:
 
 
 def main() -> int:
-    # 用仓库内 .tmp：某些环境（%TEMP% 不可写、杀软/沙箱）下 tempfile 会失败。
-    temp_root = ROOT / ".tmp" / f"smoke-{os.getpid()}"
-    shutil.rmtree(temp_root, ignore_errors=True)
-    temp_root.mkdir(parents=True, exist_ok=True)
+    temp_root = Path(tempfile.mkdtemp(prefix="dsh-memory-smoke-"))
     client = McpClient(temp_root)
     try:
         init = client.request(
@@ -111,12 +109,16 @@ def main() -> int:
                 "archive_read",
                 "archive_search",
                 "archive_write",
+                "diary_list",
+                "diary_read",
+                "diary_write",
                 "get_memory_index",
                 "read_emotion_state",
                 "read_memory_entry",
+                "search_memory",
                 "session_search",
             },
-            "七个工具齐全",
+            "十一个工具齐全",
         )
 
         emotion, is_error = client.tool("read_emotion_state", {})
@@ -158,6 +160,31 @@ def main() -> int:
         outside, is_error = client.tool("archive_read", {"file_path": "../secret.md"})
         check(is_error and outside["error"]["code"] == "path_outside_archive", "拒绝目录穿越")
 
+        empty_diary, is_error = client.tool("diary_list", {})
+        check(not is_error and empty_diary["ok"] and empty_diary["count"] == 0, "初始日记为空")
+
+        diary_secret = "今天把日记工具接进了 MCP，测试专用暗号：青柠汽水。"
+        written_diary, is_error = client.tool("diary_write", {"title": "接入日记工具", "content": diary_secret})
+        check(not is_error and written_diary["ok"], "diary_write 成功")
+        check(written_diary["path"].startswith("diary/"), "日记位于 diary/ 目录")
+        diary_file = temp_root / written_diary["path"]
+        check(diary_file.is_file(), "日记密文已落盘")
+        check("青柠汽水" not in diary_file.read_bytes().decode("utf-8", errors="ignore"), "日记正文没有明文落盘")
+
+        listed_diaries, is_error = client.tool("diary_list", {})
+        check(not is_error and listed_diaries["total"] == 1, "diary_list 列出新日记")
+        check(listed_diaries["entries"][0]["title"] == "接入日记工具", "diary_list 返回标题")
+        check("content" not in listed_diaries["entries"][0], "diary_list 不返回正文")
+
+        read_diary, is_error = client.tool("diary_read", {"entry": listed_diaries["entries"][0]["path"]})
+        check(not is_error and read_diary["ok"] and "青柠汽水" in read_diary["content"], "diary_read 解密正文")
+        by_title, is_error = client.tool("diary_read", {"entry": "接入日记工具"})
+        check(not is_error and by_title["title"] == "接入日记工具", "diary_read 支持标题匹配")
+        escaped_diary, is_error = client.tool("diary_read", {"entry": "../secret.md"})
+        check(is_error and escaped_diary["error"]["code"] == "path_outside_diary", "日记读取拒绝目录穿越")
+        empty_diary_write, is_error = client.tool("diary_write", {"title": "空", "content": "   "})
+        check(is_error and empty_diary_write["error"]["code"] == "invalid_argument", "拒绝空日记")
+
         missing, is_error = client.tool("archive_read", {"file_path": "archive/nope.md"})
         check(is_error and missing["error"]["code"] == "file_not_found", "缺失文件返回 file_not_found")
 
@@ -170,6 +197,11 @@ def main() -> int:
 
         missing_entry, is_error = client.tool("read_memory_entry", {"entry_id": "does-not-exist"})
         check(is_error and missing_entry["error"]["code"] == "not_found", "缺失记忆条目返回 not_found")
+
+        unified, is_error = client.tool("search_memory", {"query": "TCP 重传怎么排查", "scope": "archive"})
+        check(not is_error and unified["ok"], "search_memory 成功")
+        check(unified["returned"] >= 1, "search_memory 命中自然语言问句")
+        check(unified["results"][0]["source"] == "archive", "search_memory 标注来源层")
 
         empty_search, is_error = client.tool("archive_search", {"query": "量子引力不存在"})
         check(not is_error and empty_search["count"] == 0, "无命中返回空列表")

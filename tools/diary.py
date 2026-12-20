@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""小肥鱼的日记：Windows DPAPI 加密的本地日记。
+"""DSH 本地加密日记：Windows DPAPI。
 
 设计要点
-- 密文写在 D:\\dsh-memory-system\\diary\\YYYY-MM\\YYYY-MM-DD_HHMMSS.md.dpapi
+- 密文默认写在 ~/.dsh/memory-system/diary/YYYY-MM/YYYY-MM-DD_HHMMSS.md.dpapi（可用 --root 覆盖）
 - 文件名只带时间，标题和正文一起加密，别人看目录也看不出写了啥
 - 用 Windows DPAPI（当前用户作用域）加密：只有"这台机器 + 这个 Windows 账号"能解开
 - 所以"后门"是天生就有的：用户本人用同一个账号跑 read / export 就能读全部内容，
@@ -15,7 +15,7 @@
     echo 正文 | python diary.py write --title "标题" --stdin
     python diary.py list
     python diary.py read <文件路径或前缀>
-    python diary.py export --out E:\\diary-plain
+    python diary.py export --out diary-plain
     python diary.py doctor
 """
 
@@ -29,7 +29,7 @@ from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 
-DEFAULT_ROOT = Path(r"D:\dsh-memory-system\diary")
+DEFAULT_ROOT = Path.home() / ".dsh" / "memory-system" / "diary"
 ENTRY_SUFFIX = ".md.dpapi"
 DESC = "dsh-diary"
 
@@ -100,6 +100,33 @@ def _entry_path(root: Path, now: datetime) -> Path:
     return folder / f"{now.strftime('%Y-%m-%d_%H%M%S')}{ENTRY_SUFFIX}"
 
 
+def write_entry(root: Path, title: str, body: str, now: datetime | None = None) -> Path:
+    """加密写入一条新日记；同一秒内多次写入时自动加序号，绝不覆盖旧条目。"""
+    if not body.strip():
+        raise ValueError("空日记不写")
+    now = now or datetime.now()
+    payload = {
+        "created_at": now.isoformat(timespec="seconds"),
+        "title": title or now.strftime("%Y-%m-%d"),
+        "body": body.rstrip() + "\n",
+    }
+    blob = protect(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    folder = root / now.strftime("%Y-%m")
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = now.strftime("%Y-%m-%d_%H%M%S")
+    for attempt in range(1, 100):
+        suffix = "" if attempt == 1 else f"_{attempt}"
+        target = folder / f"{stamp}{suffix}{ENTRY_SUFFIX}"
+        try:
+            # "x" 是独占创建：并发进程抢先写入时换下一个序号，而不是覆盖。
+            with target.open("xb") as stream:
+                stream.write(blob)
+            return target
+        except FileExistsError:
+            continue
+    raise OSError("同一秒内日记写入过多，无法分配文件名")
+
+
 def cmd_write(args) -> int:
     root = Path(args.root)
     if args.file:
@@ -111,14 +138,7 @@ def cmd_write(args) -> int:
     if not body.strip():
         print("空日记不写", file=sys.stderr)
         return 2
-    now = datetime.now()
-    payload = {
-        "created_at": now.isoformat(timespec="seconds"),
-        "title": args.title or now.strftime("%Y-%m-%d"),
-        "body": body.rstrip() + "\n",
-    }
-    target = _entry_path(root, now)
-    target.write_bytes(protect(json.dumps(payload, ensure_ascii=False).encode("utf-8")))
+    target = write_entry(root, args.title, body)
     print(target)
     return 0
 
@@ -233,7 +253,7 @@ def main(argv=None) -> int:
     l.set_defaults(func=cmd_list)
 
     e = sub.add_parser("export")
-    e.add_argument("--out", default=r"E:\ai-talk\diary-plain")
+    e.add_argument("--out", default="diary-plain")
     e.set_defaults(func=cmd_export)
 
     d = sub.add_parser("doctor")

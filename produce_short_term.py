@@ -58,6 +58,8 @@ except ImportError:  # pragma: no cover
 from urllib import error as urlerror
 from urllib import request as urlrequest
 
+import memory_names as mn
+
 # ---------------------------------------------------------------------------
 # 可配置常量
 # ---------------------------------------------------------------------------
@@ -83,11 +85,19 @@ MAX_MEMORIES_PER_RUN = 10        # 单次运行最多写入条数
 MIN_IMPORTANCE = 0.6             # 低于该重要度的候选直接丢弃
 MIN_STATEMENT_CHARS = 12
 MAX_STATEMENT_CHARS = 800
+# 送进模型的对话够长却一条记忆都没抽出来时，重试一次（多半是模型偷懒/输出截断）。
+EMPTY_RESULT_RETRY_CHARS = 1500
+EMPTY_RESULT_RETRY_HINT = (
+    "\n\n注意：上一轮 memories 为空，但这段对话确实包含可复用的稳定事实。"
+    "请再检查一遍，至少输出 1 条记忆；确实没有就保持空数组。\n"
+)
 MAX_SESSION_AGE_DAYS = 14        # 太久没动的会话不再回填，避免首次运行爆量
 MAX_SESSION_FAILURES = 3         # 同一会话连续失败多少次后隔离，避免坏会话每轮刷错误
 LOG_LEVEL_DEFAULT = "INFO"
 
 NODE_TIMEOUT_SECONDS = 90
+# 后台生产者也保持静默：Node 解压会话时不创建、不弹出控制台窗口。
+NODE_CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 LLM_TIMEOUT_SECONDS = 120
 LOCK_TIMEOUT_SECONDS = 30
 
@@ -434,6 +444,7 @@ def read_session_events(node: str, helper: Path, session_file: Path) -> list[dic
         encoding="utf-8",
         errors="replace",
         timeout=NODE_TIMEOUT_SECONDS,
+        creationflags=NODE_CREATION_FLAGS,
     )
     if completed.returncode != 0:
         raise RuntimeError(f"解压会话失败（exit {completed.returncode}）：{completed.stderr.strip()[:300]}")
@@ -567,6 +578,29 @@ def sanitize_candidate(item: dict[str, Any]) -> dict[str, Any] | None:
     return {"title": title, "statement": statement, "tags": tags, "importance": importance}
 
 
+def sanitize_reject_reason(item: dict[str, Any]) -> str:
+    """只用于日志归因：候选被丢弃是“重要度不够”还是“字段违约”。
+
+    importance 过滤是正常的价值门槛，不应算作失败（否则每轮都记 ERROR、
+    退出码 1，且游标不推进导致整段会话反复重试）。schema 违约才值得警示。
+    """
+
+    statement = str(item.get("statement") or item.get("text") or "").strip()
+    statement = re.sub(r"\s+", " ", statement)
+    if not (MIN_STATEMENT_CHARS <= len(statement) <= MAX_STATEMENT_CHARS):
+        return "length"
+    for pattern in SECRET_PATTERNS:
+        if pattern.search(statement):
+            return "secret"
+    try:
+        importance = float(item.get("importance", 0.7))
+    except (TypeError, ValueError):
+        importance = 0.7
+    if importance < MIN_IMPORTANCE:
+        return "importance"
+    return "other"
+
+
 def render_entry(meta: dict[str, Any], statement: str) -> str:
     """极简 YAML 子集，与 consolidate_memory.parse_frontmatter 对齐。"""
 
@@ -585,18 +619,29 @@ def render_entry(meta: dict[str, Any], statement: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def one_line_summary(value: str, limit: int = 160) -> str:
+    """短期记忆 frontmatter 的 summary：单行、去多余空白、限长。"""
+
+    flat = re.sub(r"\s+", " ", str(value).replace("\r", " ").replace("\n", " ")).strip()
+    return flat if len(flat) <= limit else flat[: limit - 1].rstrip() + "…"
+
+
 def write_entry(
     root: Path,
     session_id: str,
     memory: dict[str, Any],
     index: int,
 ) -> Path:
-    """按规范化陈述的 SHA-256 写入稳定文件名，支持崩溃重放。"""
+    """稳定 id 仍由规范化陈述的 SHA-256 决定；文件名改为内容摘要 + 稳定后缀。
+
+    同一陈述 → 同一 digest → 同一 id → 同一摘要文件名，因此崩溃重放与迁移后
+    的旧文件都能对上（幂等）。日期不再进文件名，写在 frontmatter 固定位置。
+    """
 
     now = now_local()
     digest = sha256_text(normalize_statement(memory["statement"]))
     entry_id = f"producer-{digest}"
-    target = root / "short-term" / f"{entry_id}.md"
+    target = root / "short-term" / mn.entry_filename(entry_id, memory["title"], memory["statement"])
     # 内容寻址：落盘后、seen 提交前崩溃，重放仍指向同一文件。
     # 不依赖 exists()，已有文件也以同一内容原子替换，避免半截旧文件。
 
@@ -604,11 +649,15 @@ def write_entry(
     meta = {
         "id": entry_id,
         "title": memory["title"],
+        "type": "short-term",
+        "date": now.strftime("%Y-%m-%d"),
         "created_at": isoformat_seconds(now),
         "updated_at": isoformat_seconds(now),
-        "source": f"session:{session_id}",
         "tags": memory["tags"],
+        "summary": one_line_summary(memory["statement"]),
         "importance": memory["importance"],
+        "source": f"session:{session_id}",
+        "status": "active",
         "producer": "produce_short_term.py",
     }
     body = f"# {memory['title']}\n\n{memory['statement']}\n"
@@ -926,17 +975,61 @@ def process(
                     save_state(state_path, state)
                 continue
             items = parsed["memories"]
-            candidates = [sanitize_candidate(item) for item in items]
-            candidates = [item for item in candidates if item is not None]
-            # 模型确实返回了条目却一条都过不了字段校验：这是 schema 违约，
-            # 不能当成“本会话没有记忆”而消费游标，否则整段内容被静默丢掉。
+            # 送进去一大段对话却返回 0 条，多半是模型偷懒/截断；重试一次再认账。
+            if not items and len(transcript) >= EMPTY_RESULT_RETRY_CHARS:
+                LOGGER.info(
+                    "会话 %s：送模型 %d 字符却返回 0 条记忆，重试一次",
+                    session_id,
+                    len(transcript),
+                )
+                try:
+                    api_calls += 1
+                    raw = call_llm(config, prompt + EMPTY_RESULT_RETRY_HINT)
+                    parsed_retry = parse_response(raw)
+                    items = parsed_retry["memories"]
+                    if not parsed["emotion_event"] and parsed_retry["emotion_event"]:
+                        parsed["emotion_event"] = parsed_retry["emotion_event"]
+                    if not parsed["persona_update"] and parsed_retry["persona_update"]:
+                        parsed["persona_update"] = parsed_retry["persona_update"]
+                    if not parsed.get("session_note") and parsed_retry.get("session_note"):
+                        parsed["session_note"] = parsed_retry["session_note"]
+                except Exception as exc:  # 重试失败就用第一轮结果继续
+                    LOGGER.warning("会话 %s：0 条记忆的重试失败（%s），沿用首轮结果", session_id, exc)
+
+            candidates: list[dict[str, Any]] = []
+            reject_reasons: dict[str, int] = {}
+            for item in items:
+                candidate = sanitize_candidate(item)
+                if candidate is not None:
+                    candidates.append(candidate)
+                else:
+                    reason = sanitize_reject_reason(item)
+                    reject_reasons[reason] = reject_reasons.get(reason, 0) + 1
             if items and not candidates:
-                LOGGER.error("会话 %s：模型返回 %d 条但全部校验失败，不推进游标（下次重试）", session_id, len(items))
-                failures += 1
-                if not dry_run:
-                    record_failure(state, key, session_file, "memories 字段全部校验失败")
-                    save_state(state_path, state)
-                continue
+                if set(reject_reasons) <= {"importance"}:
+                    # 价值门槛过滤属于正常结果：推进游标，不计失败、不退出码 1。
+                    LOGGER.info(
+                        "会话 %s：%d 条候选全部因重要度低于 %.2f 被滤掉，按“本会话无高价值记忆”处理，推进游标",
+                        session_id,
+                        len(items),
+                        MIN_IMPORTANCE,
+                    )
+                else:
+                    # schema 违约：已经重试过一次仍是废数据，继续卡游标会让该会话永远处理不完，
+                    # 所以标记跳过并推进游标，同时把原文段留在日志里供人工复查。
+                    LOGGER.warning(
+                        "会话 %s：%d 条候选全部未通过校验（%s），已放弃本段并推进游标；原文段见下方 TRUNCATED-SEGMENT 日志",
+                        session_id,
+                        len(items),
+                        reject_reasons,
+                    )
+                    LOGGER.warning(
+                        "TRUNCATED-SEGMENT session=%s seq<=%s chars=%d head=%s",
+                        session_id,
+                        seq_to_mark,
+                        len(transcript),
+                        transcript[:200].replace("\n", " "),
+                    )
 
             kept: list[dict[str, Any]] = []
             batch_seen: set[str] = set()

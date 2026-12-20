@@ -127,10 +127,12 @@ try {
     Write-Warn "无法设置登录延迟：$($_.Exception.Message)"
 }
 
-$hourlyTrigger = New-ScheduledTaskTrigger `
+# 每 6 小时一次：consolidate 内部本身就有 6 小时幂等闸门，
+# 之前每小时触发有 5/6 是纯空转写日志，纯粹制造噪声。
+$flushTrigger = New-ScheduledTaskTrigger `
     -Once `
     -At (Get-Date).AddMinutes(5) `
-    -RepetitionInterval (New-TimeSpan -Hours 1) `
+    -RepetitionInterval (New-TimeSpan -Hours 6) `
     -RepetitionDuration (New-TimeSpan -Days 3650)
 
 $flushAction = New-Action -ScriptPath $runnerConsolidate -ScriptArgs @(
@@ -139,7 +141,7 @@ $flushAction = New-Action -ScriptPath $runnerConsolidate -ScriptArgs @(
 Register-ScheduledTask `
     -TaskName 'DSH-Memory-SessionFlush' `
     -Action $flushAction `
-    -Trigger @($bootTrigger, $hourlyTrigger) `
+    -Trigger @($bootTrigger, $flushTrigger) `
     -Settings $settings `
     -Description 'DSH 记忆补跑：登录 5 分钟后 + 每小时检查；脚本内 6 小时幂等' `
     -Force | Out-Null
@@ -191,4 +193,4 @@ Write-Info '已注册 DSH-Memory-Backup'
 
 Write-Info '完成。检查：Get-ScheduledTask -TaskName "DSH-Memory-*"'
 Write-Info '立即测试：Start-ScheduledTask -TaskName "DSH-Memory-Produce"'
-Write-Info '查看日志：Get-Content "$Root\logs\task-stdout.log" -Tail 50'
+Write-Info '查看日志：Get-ChildItem "$Root\logs\task-*.log" | Sort-Object LastWriteTime | Select-Object -Last 3'

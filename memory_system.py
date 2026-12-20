@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -34,6 +36,8 @@ from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Iterator
+
+import memory_names as mn
 
 # ---------------------------------------------------------------------------
 # 可配置常量（放在顶部，便于部署时调整）
@@ -62,7 +66,7 @@ MAX_ACCESS_RECORDS = 500
 # 索引表头是固定契约，consolidate_memory.py 与检索逻辑都依赖它。
 ARCHIVE_INDEX_HEADER = """# 归档索引
 
-> 由 `mcp__memory__archive_write` 自动维护。检索请用 `archive_search`，不要手工遍历目录。
+> 由 `mcp__memory__archive_write` 与 `tools/kb_sync.py` 自动维护。本表是机器检索主索引；想快速读懂某个月记了什么，打开该月文件夹里的 `INDEX.md`（摘要的摘要）。检索请用 `archive_search`。
 
 | id | title | domain | subdomain | tags | summary | path | created_at | status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -506,6 +510,7 @@ def archive_read(root: Path, args: dict[str, Any]) -> dict[str, Any]:
         "file_path": relative_to_root(target, root),
         "bytes": size,
         "title": str(meta.get("title", "")),
+        "date": str(meta.get("date", "") or mn.date_part(meta.get("created_at", ""))),
         "content": text,
     }
 
@@ -516,67 +521,43 @@ def archive_search(root: Path, args: dict[str, Any]) -> dict[str, Any]:
         raise ToolFailure("invalid_argument", "query 不能为空")
     columns = ["id", "title", "domain", "subdomain", "tags", "summary", "path", "created_at", "status"]
     rows = read_index(root, "archive/INDEX.md", columns, ARCHIVE_INDEX_HEADER)
+    tools_dir = str(Path(__file__).resolve().parent / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import kb_sync  # lazy: avoids a circular import at module load
 
-    query_fold = query.casefold()
-    tokens = [token.casefold() for token in re.split(r"[\s,，;；]+", query_fold) if token.strip()]
-    if not tokens:
-        tokens = [query_fold]
-
+    rows_by_id = {row.get("id", ""): row for row in rows if row.get("id", "")}
+    rows_by_path = {row.get("path", ""): row for row in rows if row.get("path", "")}
     results: list[dict[str, Any]] = []
-    for row in rows:
-        title = row.get("title", "")
-        summary = row.get("summary", "")
-        tags = row.get("tags", "")
-        domain = row.get("domain", "")
-        subdomain = row.get("subdomain", "")
-        haystack = " ".join([title, summary, tags, domain, subdomain]).casefold()
-        score = 0.0
-        if query_fold == title.casefold():
-            score += 10
-        elif query_fold and query_fold in title.casefold():
-            score += 5
-        if query_fold and query_fold in tags.casefold():
-            score += 4
-        if query_fold and query_fold in summary.casefold():
-            score += 3
-        if query_fold and query_fold in f"{domain} {subdomain}".casefold():
-            score += 2
-        for token in tokens:
-            if token in title.casefold():
-                score += 2
-            if token in tags.casefold():
-                score += 2
-            if token in summary.casefold():
-                score += 1
-            if token in f"{domain} {subdomain}".casefold():
-                score += 1
-        if score <= 0 and query_fold in haystack:
-            score = 1
-        if score <= 0:
-            continue
+    # 归档统一走正文全文检索（同一套中文分析/BM25F 排名器），INDEX 只补全元数据。
+    for hit in kb_sync.fulltext_search(root, query, MAX_SEARCH_RESULTS):
+        row = rows_by_id.get(hit["id"], {}) or rows_by_path.get(hit.get("path", ""), {})
+        matched_fields = hit.get("matched_in", [])
         results.append(
             {
-                "id": row.get("id", ""),
-                "title": title,
-                "domain": domain,
-                "subdomain": subdomain,
-                "tags": normalize_tag_list(tags),
-                "summary": summary,
-                "path": row.get("path", ""),
+                "id": hit["id"] or hit["path"],
+                "title": hit["title"],
+                "domain": hit["domain"] or row.get("domain", ""),
+                "subdomain": hit["subdomain"] or row.get("subdomain", ""),
+                "tags": hit["tags"],
+                "summary": row.get("summary", ""),
+                "path": hit["path"],
                 "created_at": row.get("created_at", ""),
-                "status": row.get("status", ""),
-                "score": round(score, 2),
+                "date": mn.date_part(row.get("created_at", "")),
+                "status": hit["status"],
+                "score": hit["score"],
+                "coverage": hit.get("coverage", 0.0),
+                "matched_in": "body" if ("body" in matched_fields or not matched_fields) else matched_fields[0],
+                "matched_fields": matched_fields,
+                "matched_terms": hit["matched_terms"],
+                "snippet": hit["snippet"],
             }
         )
-
-    # 先按时间倒序，再按分数倒序；Python 稳定排序保证同分时时间新的在前。
-    results.sort(key=lambda item: item["created_at"], reverse=True)
-    results.sort(key=lambda item: -float(item["score"]))
     return {
         "ok": True,
         "query": query,
-        "count": len(results[:MAX_SEARCH_RESULTS]),
-        "results": results[:MAX_SEARCH_RESULTS],
+        "count": len(results),
+        "results": results,
     }
 
 
@@ -607,17 +588,19 @@ def archive_write(root: Path, args: dict[str, Any]) -> dict[str, Any]:
         domain, subdomain = raw_domain, raw_subdomain
     tags = normalize_tag_list(args.get("tags"))
     summary = make_summary(content)
-    created_at = now_iso()
-    entry_id = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{os.urandom(3).hex()}"
+    created_now = datetime.now().astimezone()
+    created_at = created_now.isoformat(timespec="seconds")
+    entry_id = f"{created_now.strftime('%Y%m%d-%H%M%S')}-{os.urandom(3).hex()}"
 
-    month = datetime.now().strftime("%Y-%m")
+    month = created_now.strftime("%Y-%m")
     if domain == "inbox":
         target_dir = root / "archive" / "inbox" / month
     else:
         target_dir = root / "archive" / domain / subdomain / month
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    base_name = f"{datetime.now().strftime('%Y-%m-%d')}_{safe_slug(title)}"
+    # v2 命名：<摘要>-<稳定后缀>.md；日期只放正文 frontmatter，不进文件名。
+    base_name = mn.archive_filename(title, entry_id)[:-3]
     lock_path = root / ".locks" / "archive.lock"
     with file_lock(lock_path):
         target: Path | None = None
@@ -637,22 +620,43 @@ def archive_write(root: Path, args: dict[str, Any]) -> dict[str, Any]:
         if target is None:
             raise ToolFailure("file_conflict", "同名归档文件过多，请换一个标题")
         relative_path = relative_to_root(target, root)
-        _append_index_row(
-            root,
-            "archive/INDEX.md",
-            ARCHIVE_INDEX_HEADER,
-            [
-                entry_id,
-                title,
-                domain,
-                subdomain,
-                ",".join(tags),
-                summary,
-                relative_path,
-                created_at,
-                "active",
-            ],
-        )
+        try:
+            _append_index_row(
+                root,
+                "archive/INDEX.md",
+                ARCHIVE_INDEX_HEADER,
+                [
+                    entry_id,
+                    title,
+                    domain,
+                    subdomain,
+                    ",".join(tags),
+                    summary,
+                    relative_path,
+                    created_at,
+                    "active",
+                ],
+            )
+        except Exception:
+            # 索引追加失败时回滚刚写入的笔记，避免留下索引不知道的孤儿文件。
+            # 仍在 archive.lock 临界区内，其他写入者不会看到半成品。
+            try:
+                target.unlink()
+            except OSError:
+                LOGGER.warning("索引追加失败后回滚孤儿笔记失败：%s", target, exc_info=True)
+            raise
+        # 月文件夹索引（摘要的摘要）是派生视图：写失败不回滚笔记，下一次 kb_sync 会自愈。
+        try:
+            tools_dir = str(Path(__file__).resolve().parent / "tools")
+            if tools_dir not in sys.path:
+                sys.path.insert(0, tools_dir)
+            import kb_sync  # lazy: avoids circular import at module load
+
+            refresh = getattr(kb_sync, "refresh_month_index", None)
+            if refresh is not None:
+                refresh(root, target_dir)
+        except Exception:
+            LOGGER.warning("刷新月文件夹索引失败（稍后 kb_sync 会补齐）：%s", target_dir, exc_info=True)
 
     domain_label = DOMAIN_LABELS.get(domain, domain)
     if domain == "inbox":
@@ -669,6 +673,7 @@ def archive_write(root: Path, args: dict[str, Any]) -> dict[str, Any]:
         "summary": summary,
         "path": relative_path,
         "created_at": created_at,
+        "date": created_now.strftime("%Y-%m-%d"),
         "status": "active",
         "index_updated": True,
         "confirmation": confirmation,
@@ -686,15 +691,17 @@ def _render_archive_markdown(
     content: str,
 ) -> str:
     body = content.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    # 字段顺序是契约：与 tools/kb_sync.MANAGED_ORDER 完全一致，保证写入后同步零漂移。
     return (
         "---\n"
         f"id: {yaml_quote(entry_id)}\n"
         f"title: {yaml_quote(title)}\n"
         f"domain: {yaml_quote(domain)}\n"
         f"subdomain: {yaml_quote(subdomain)}\n"
+        f"date: {yaml_quote(mn.date_part(created_at))}\n"
+        f"created_at: {yaml_quote(created_at)}\n"
         f"tags: {yaml_list(tags)}\n"
         f"summary: {yaml_quote(summary)}\n"
-        f"created_at: {yaml_quote(created_at)}\n"
         f"status: {yaml_quote('active')}\n"
         "---\n\n"
         f"{body}\n"
@@ -714,6 +721,178 @@ def _append_index_row(root: Path, relative_index: str, header: str, cells: list[
     if "| --- |" not in current:
         current = header + "\n" + current
     atomic_write_text(path, current + row)
+
+
+_RETRIEVAL_DOC_CACHE: dict[str, tuple[Any, ...]] = {}
+_RETRIEVAL_MODULE: Any | None = None
+_RETRIEVAL_ROOT_CACHE: dict[str, Path] = {}
+_RETRIEVAL_TARGET_CACHE: dict[tuple[str, str], Path | None] = {}
+
+
+def _retrieval_module() -> Any:
+    """Lazy import so the MCP server still starts if tools/ is absent."""
+    global _RETRIEVAL_MODULE
+    if _RETRIEVAL_MODULE is not None:
+        return _RETRIEVAL_MODULE
+    tools_dir = str(Path(__file__).resolve().parent / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import retrieval  # type: ignore[import-not-found]
+
+    _RETRIEVAL_MODULE = retrieval
+    return retrieval
+
+
+def _index_memory_entry(
+    root: Path,
+    entry: dict[str, Any],
+    memory_type: str,
+    key: str,
+) -> Any:
+    """Build an indexed view of one memory entry; body is cached by file signature."""
+    retrieval = _retrieval_module()
+    relative_path = str(entry.get("path", ""))
+    body = ""
+    cache_key = ""
+    signature: tuple[int, int] | None = None
+    target: Path | None = None
+    if relative_path:
+        root_key = str(root)
+        target_key = (root_key, relative_path)
+        if target_key in _RETRIEVAL_TARGET_CACHE:
+            # 路径校验结果按进程缓存；每次查询仍用 stat 签名校验文件是否改变。
+            target = _RETRIEVAL_TARGET_CACHE[target_key]
+        else:
+            try:
+                root_resolved = _RETRIEVAL_ROOT_CACHE.get(root_key)
+                if root_resolved is None:
+                    root_resolved = root.resolve()
+                    _RETRIEVAL_ROOT_CACHE[root_key] = root_resolved
+                candidate = (root / relative_path).resolve(strict=False)
+                target = candidate if candidate.is_relative_to(root_resolved) and candidate.suffix.lower() == ".md" else None
+            except OSError:
+                target = None
+            if len(_RETRIEVAL_TARGET_CACHE) > 20000:
+                _RETRIEVAL_TARGET_CACHE.clear()
+            _RETRIEVAL_TARGET_CACHE[target_key] = target
+    cached = None
+    if target is not None:
+        try:
+            stat = target.stat()
+            if target.is_file():
+                signature = (stat.st_mtime_ns, stat.st_size)
+                cache_key = str(target)
+                cached = _RETRIEVAL_DOC_CACHE.get(cache_key)
+                if cached is not None and cached[0] != signature:
+                    cached = None
+        except OSError:
+            cached = None
+
+    if cached is not None:
+        _, tokens, lengths, norm_fields, raw_fields = cached
+    else:
+        if target is not None and signature is not None:
+            try:
+                _meta, raw_body = parse_frontmatter(read_text(target))
+                body = _searchable_memory_body(
+                    raw_body,
+                    str(entry.get("title", "")),
+                    str(entry.get("summary", "")),
+                )
+            except (OSError, ValueError) as exc:
+                LOGGER.warning("检索时读取记忆正文失败（仅用索引字段）：%s %s", relative_path, exc)
+        taxonomy = " ".join(
+            [
+                memory_type,
+                str(entry.get("type", "")),
+                str(entry.get("domain", "")),
+                str(entry.get("subdomain", "")),
+            ]
+        )
+        fields = {
+            "title": entry.get("title", ""),
+            "tags": " ".join(str(item) for item in (entry.get("tags") or [])),
+            "summary": entry.get("summary", ""),
+            "body": body,
+            "taxonomy": taxonomy,
+        }
+        indexed = retrieval.index_document(key, fields)
+        tokens, lengths = indexed.tokens, indexed.lengths
+        norm_fields, raw_fields = indexed.norm_fields, indexed.raw_fields
+        if cache_key and signature is not None:
+            if len(_RETRIEVAL_DOC_CACHE) > 20000:
+                _RETRIEVAL_DOC_CACHE.clear()
+            _RETRIEVAL_DOC_CACHE[cache_key] = (signature, tokens, lengths, norm_fields, raw_fields)
+    moment = parse_iso_datetime(entry.get("updated_at"))
+    return retrieval.IndexedDocument(
+        key=key,
+        tokens=tokens,
+        lengths=lengths,
+        norm_fields=norm_fields,
+        raw_fields=raw_fields,
+        payload={"updated_at_ts": moment.timestamp() if moment is not None else 0.0},
+    )
+
+
+def _searchable_memory_body(raw_body: str, title: str, summary: str) -> str:
+    """Strip rendering boilerplate that would otherwise drown out real content.
+
+    Stored entries repeat the title, summary and auto-generated 来源/说明
+    sections in the Markdown body.  Indexing those duplicates makes every
+    entry look relevant to words like 系统/整理, and snippets show the answer
+    twice.  Keep only the substantive body; title and summary remain indexed
+    as their own fields.
+    """
+    lines = raw_body.lstrip().splitlines()
+    for index, line in enumerate(lines):
+        if re.fullmatch(r"##\s*(?:来源|说明)\s*", line.strip()):
+            lines = lines[:index]
+            break
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if lines and re.match(r"^#\s+", lines[0]):
+        lines.pop(0)
+    # Drop a leading paragraph identical to the title/summary (rendered
+    # entries put the summary sentence again at the top of the body).
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    paragraph: list[str] = []
+    while lines and lines[0].strip():
+        paragraph.append(lines.pop(0))
+    first = one_line(" ".join(paragraph))
+    if first and first not in {one_line(title), one_line(summary)}:
+        lines = paragraph + [""] + lines
+    return strip_markdown("\n".join(lines))
+
+
+def _rank_index_rows(
+    root: Path,
+    rows: list[dict[str, Any]],
+    entries: list[dict[str, Any]],
+    query: str,
+    memory_type: str,
+) -> list[dict[str, Any]]:
+    """Rank already-filtered public entries; return merged result dicts."""
+    retrieval = _retrieval_module()
+    docs = [
+        _index_memory_entry(root, entry, memory_type, str(position))
+        for position, entry in enumerate(entries)
+    ]
+    ranked = retrieval.rank_documents(docs, query)
+    merged: list[dict[str, Any]] = []
+    for hit in ranked:
+        entry = dict(entries[int(hit["key"])])
+        entry.update(
+            {
+                "score": hit["score"],
+                "coverage": hit.get("coverage", 0.0),
+                "matched_in": hit["matched_in"],
+                "matched_terms": hit["matched_terms"],
+                "snippet": hit["snippet"],
+            }
+        )
+        merged.append(entry)
+    return merged
 
 
 def get_memory_index(root: Path, args: dict[str, Any]) -> dict[str, Any]:
@@ -747,18 +926,68 @@ def get_memory_index(root: Path, args: dict[str, Any]) -> dict[str, Any]:
                 "type": row.get("type", memory_type),
                 "tags": normalize_tag_list(row.get("tags", "")),
                 "summary": row.get("summary", ""),
+                "digest": mn.condense_summary(row.get("summary", ""), row.get("title", ""), 48),
                 "confidence": confidence,
+                "date": mn.date_part(row.get("updated_at", "")),
                 "updated_at": row.get("updated_at", ""),
                 "path": row.get("path", ""),
+                "filename": Path(row.get("path", "")).name,
             }
         )
-    return {
+    total = len(entries)
+
+    query = str(args.get("query", "") or "").strip()
+    tag = str(args.get("tag", "") or "").strip().lower()
+    mode = "ranked" if query else "browse"
+
+    if tag:
+        entries = [
+            entry
+            for entry in entries
+            if any(tag == str(item).lower() for item in (entry.get("tags") or []))
+        ]
+    if query:
+        # 自然语言问句 + 中文分词（字二元组）+ 正文 BM25F；结果按相关度排序。
+        entries = _rank_index_rows(root, rows, entries, query, memory_type)
+    else:
+        entries.sort(key=lambda entry: str(entry.get("updated_at", "")), reverse=True)
+    matched = len(entries)
+
+    limit_default = 40
+    max_limit = 200
+    try:
+        limit = int(args.get("limit", limit_default))
+    except (TypeError, ValueError):
+        limit = limit_default
+    try:
+        offset = int(args.get("offset", 0))
+    except (TypeError, ValueError):
+        offset = 0
+    limit = max(1, min(limit, max_limit))
+    offset = max(0, offset)
+    page = entries[offset : offset + limit]
+
+    response = {
         "ok": True,
         "memory_type": memory_type,
         "index_path": relative,
-        "count": len(entries),
-        "entries": entries,
+        "count": total,
+        "matched": matched,
+        "returned": len(page),
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset + len(page) < matched,
+        "query": query,
+        "tag": tag,
+        "mode": mode,
+        "entries": page,
     }
+    if query and not page:
+        response["hint"] = (
+            "没有找到相关记忆。可以换更短的关键词、去掉限定词，"
+            "或用 search_memory 同时检索归档与原始会话。"
+        )
+    return response
 
 
 def _record_memory_access(root: Path, entry_id: str) -> None:
@@ -828,6 +1057,7 @@ def read_memory_entry(root: Path, args: dict[str, Any]) -> dict[str, Any]:
                 "entry_id": entry_id,
                 "memory_type": memory_type,
                 "path": relative_to_root(target, root),
+                "date": mn.memory_date(meta, str(row.get("updated_at", ""))),
                 "frontmatter": meta,
                 "content": body.strip("\n"),
                 "raw": text,
@@ -970,6 +1200,9 @@ MAX_SESSION_SCAN = 200
 SESSION_SNIPPET_CHARS = 160
 SESSION_MAX_HITS = 500
 NODE_TIMEOUT_SECONDS = 90
+# Windows 下 MCP 服务由 pythonw.exe（无控制台）启动；解压会话的 node 子进程必须
+# 显式带 CREATE_NO_WINDOW，否则 GUI 父进程会为控制台子系统子进程新建可见黑窗。
+NODE_CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 MAX_CACHE_FILES = 200
 
 
@@ -1058,6 +1291,7 @@ def _decompress_session(root: Path, session_file: Path, node: str) -> dict[str, 
             encoding="utf-8",
             errors="replace",
             timeout=NODE_TIMEOUT_SECONDS,
+            creationflags=NODE_CREATION_FLAGS,
         )
     except subprocess.TimeoutExpired:
         raise ToolFailure("timeout", f"解压会话超时（>{NODE_TIMEOUT_SECONDS}s）：{session_file.name}")
@@ -1277,19 +1511,382 @@ def session_search(root: Path, args: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# 日记：加密存放在 diary/ 下，只通过专用工具读写；与 archive / 记忆层隔离
+# ---------------------------------------------------------------------------
+
+DIARY_MODULE_NAME = "dsh_diary_impl"
+MAX_DIARY_TITLE_CHARS = 200
+MAX_DIARY_BODY_BYTES = 256 * 1024
+
+
+def _diary_impl() -> Any:
+    """加载同目录 tools/diary.py，复用其 DPAPI 加解密与写入逻辑。"""
+    module = sys.modules.get(DIARY_MODULE_NAME)
+    if module is not None:
+        return module
+    impl_path = Path(__file__).resolve().parent / "tools" / "diary.py"
+    if not impl_path.is_file():
+        raise ToolFailure("diary_unavailable", "找不到日记模块 tools/diary.py")
+    spec = importlib.util.spec_from_file_location(DIARY_MODULE_NAME, impl_path)
+    if spec is None or spec.loader is None:
+        raise ToolFailure("diary_unavailable", "无法加载日记模块")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[DIARY_MODULE_NAME] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:  # noqa: BLE001
+        sys.modules.pop(DIARY_MODULE_NAME, None)
+        LOGGER.exception("加载日记模块失败")
+        raise ToolFailure("diary_unavailable", f"无法加载日记模块：{type(exc).__name__}") from exc
+    return module
+
+
+def _resolve_diary_entry(root: Path, needle: str, impl: Any) -> Path:
+    """把工具参数解析为 diary/ 内的一条真实密文；拒绝目录穿越。"""
+    raw = str(needle or "").strip()
+    if not raw:
+        raise ToolFailure("invalid_argument", "entry 不能为空")
+    diary_root = (root / "diary").resolve(strict=False)
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        normalized = raw.replace("\\", "/")
+        candidate = (root / normalized) if normalized.startswith("diary/") else (diary_root / normalized)
+    try:
+        resolved = candidate.resolve(strict=False)
+    except OSError as exc:
+        raise ToolFailure("invalid_path", f"无法解析路径：{raw}") from exc
+    if not resolved.is_relative_to(diary_root):
+        raise ToolFailure("path_outside_diary", f"路径必须位于 diary 目录内：{raw}")
+    if resolved.is_file():
+        if not resolved.name.lower().endswith(".md.dpapi"):
+            raise ToolFailure("invalid_file_type", "只允许读取加密日记（.md.dpapi）")
+        return resolved
+    if "/" in raw or "\\" in raw:
+        raise ToolFailure("diary_not_found", f"日记不存在：{raw}")
+    files = sorted(diary_root.rglob("*" + impl.ENTRY_SUFFIX)) if diary_root.is_dir() else []
+    hits = [f for f in files if raw in f.name]
+    if not hits:
+        # 文件名只有时间；再按解密后的标题匹配，坏文件跳过。
+        for f in files:
+            try:
+                if raw in str(impl._load(f).get("title", "")):
+                    hits.append(f)
+            except Exception:  # noqa: BLE001
+                continue
+    if not hits:
+        raise ToolFailure("diary_not_found", f"没找到日记：{raw}")
+    if len(hits) > 1:
+        raise ToolFailure("diary_ambiguous", f"匹配到 {len(hits)} 条日记，请给出更长的文件名前缀或完整路径")
+    return hits[0]
+
+
+def diary_write(root: Path, args: dict[str, Any]) -> dict[str, Any]:
+    title = one_line(str(args.get("title", "")), MAX_DIARY_TITLE_CHARS)
+    body = str(args.get("content", ""))
+    if not title:
+        raise ToolFailure("invalid_argument", "title 不能为空")
+    if not body.strip():
+        raise ToolFailure("invalid_argument", "content 不能为空")
+    if len(body.encode("utf-8")) > MAX_DIARY_BODY_BYTES:
+        raise ToolFailure("content_too_large", f"日记正文超过 {MAX_DIARY_BODY_BYTES} 字节上限")
+    impl = _diary_impl()
+    try:
+        target = impl.write_entry(root / "diary", title, body)
+        data = impl._load(target)
+    except Exception as exc:  # noqa: BLE001 - 加密或落盘失败要返回可读错误
+        LOGGER.exception("写日记失败")
+        raise ToolFailure("diary_write_failed", f"写日记失败：{type(exc).__name__}") from exc
+    return {
+        "ok": True,
+        "title": str(data.get("title", "")),
+        "created_at": str(data.get("created_at", "")),
+        "path": relative_to_root(target, root),
+        "bytes": target.stat().st_size,
+        "encrypted": True,
+        "note": "已加密写入 diary/。只需简短告诉用户已记一笔，不要在聊天里复述正文。",
+    }
+
+
+def diary_list(root: Path, args: dict[str, Any]) -> dict[str, Any]:
+    raw_limit = args.get("limit", 20)
+    try:
+        limit = int(raw_limit)
+    except (TypeError, ValueError) as exc:
+        raise ToolFailure("invalid_argument", "limit 必须是整数") from exc
+    if limit < 1 or limit > 100:
+        raise ToolFailure("invalid_argument", "limit 必须在 1~100 之间")
+    impl = _diary_impl()
+    diary_root = root / "diary"
+    files = sorted(diary_root.rglob("*" + impl.ENTRY_SUFFIX), key=lambda f: (f.stat().st_mtime_ns, f.name), reverse=True) if diary_root.is_dir() else []
+    entries: list[dict[str, Any]] = []
+    for f in files[:limit]:
+        entry: dict[str, Any] = {"path": relative_to_root(f, root), "bytes": f.stat().st_size}
+        try:
+            data = impl._load(f)
+            entry.update({"title": str(data.get("title", "")), "created_at": str(data.get("created_at", "")), "readable": True})
+        except Exception:  # noqa: BLE001 - 坏条目也要列出来，正文不返回
+            entry.update({"title": "", "created_at": "", "readable": False})
+        entries.append(entry)
+    return {
+        "ok": True,
+        "count": len(entries),
+        "total": len(files),
+        "has_more": len(files) > len(entries),
+        "entries": entries,
+    }
+
+
+def diary_read(root: Path, args: dict[str, Any]) -> dict[str, Any]:
+    impl = _diary_impl()
+    target = _resolve_diary_entry(root, str(args.get("entry", "")), impl)
+    try:
+        data = impl._load(target)
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning("日记解密失败：%s", target.name)
+        raise ToolFailure("diary_unreadable", f"日记无法解密：{target.name}") from exc
+    return {
+        "ok": True,
+        "title": str(data.get("title", "")),
+        "created_at": str(data.get("created_at", "")),
+        "path": relative_to_root(target, root),
+        "content": str(data.get("body", "")),
+    }
+
+
+_UNIFIED_SCOPE_LAYERS = {
+    "all": ("long-term", "mid-term", "archive"),
+    "long-term": ("long-term",),
+    "mid-term": ("mid-term",),
+    "archive": ("archive",),
+}
+_DEFAULT_UNIFIED_RESULTS = 5
+# 只保留跨层校准分不低于首条该比例的尾部候选：相关条目通常紧贴首条，
+# 远弱于首条的命中大多是只撞到一个常见词的噪声。
+_UNIFIED_TAIL_RATIO = 0.5
+# 首条分数低于此值时提示模型这是弱证据，只可当线索、不可当确定事实。
+_UNIFIED_WEAK_THRESHOLD = 0.30
+# 极低分命中通常是只撞到一个常见虚词/问句词的噪声（如泛泛问天气却撞到日记），
+# 即使相对门槛内也直接丢弃；0.10 高于这类噪声、低于真实但证据偏弱的命中。
+_UNIFIED_MIN_CROSS_SCORE = 0.10
+
+
+def search_memory(root: Path, args: dict[str, Any]) -> dict[str, Any]:
+    """首选检索入口：一次提问同时查长期、中期记忆与归档笔记。
+
+    默认返回精简 brief 视图（只含定位与摘要所需字段）以节省上下文；
+    detail=full 才返回完整匹配元数据。排序后丢弃低于绝对噪声下限的
+    极弱命中，再按首条分数做相对证据裁剪，
+    证据弱时附 weak_note；tag 为精确标签过滤（大小写不敏感）。
+    """
+    query = str(args.get("query", "") or "").strip()
+    if not query:
+        raise ToolFailure("invalid_argument", "query 不能为空")
+    scope = str(args.get("scope", "all") or "all").strip().lower()
+    if scope not in _UNIFIED_SCOPE_LAYERS:
+        raise ToolFailure("invalid_argument", "scope 只能是 all、long-term、mid-term 或 archive")
+    detail = str(args.get("detail", "brief") or "brief").strip().lower()
+    if detail not in {"brief", "full"}:
+        raise ToolFailure("invalid_argument", "detail 只能是 brief 或 full")
+    try:
+        limit = int(args.get("limit", _DEFAULT_UNIFIED_RESULTS))
+    except (TypeError, ValueError):
+        limit = _DEFAULT_UNIFIED_RESULTS
+    limit = max(1, min(limit, MAX_SEARCH_RESULTS))
+    raw_tag = args.get("tag", "")
+    tag_wanted = {item.casefold() for item in normalize_tag_list(raw_tag if isinstance(raw_tag, (str, list, tuple)) else "")}
+    layers = _UNIFIED_SCOPE_LAYERS[scope]
+    counts_by_layer: dict[str, int] = {}
+    layer_sizes: dict[str, int] = {}
+    candidates: list[tuple[float, int, int, dict[str, Any]]] = []
+
+    def _cross_layer_score(item: dict[str, Any], layer_size: int) -> float:
+        """Merge layers without letting tiny corpora inflate weak matches.
+
+        Raw BM25F scores depend on each layer's document count and term
+        frequency, so they cannot be compared directly.  Use within-layer
+        relative strength, reward covering more of the query (quadratically),
+        and gate on layer-size-normalised evidence: a short archive note that
+        merely happens to be dense in query words must not beat a direct
+        long-term answer when its absolute evidence is tiny.
+        """
+        coverage = float(item.get("coverage", 0.0))
+        evidence = float(item.get("score", 0.0)) / math.log(1.0 + max(1, layer_size))
+        confidence = min(1.0, evidence)
+        return round(
+            coverage * coverage
+            * (0.5 + 0.5 * float(item.get("layer_relative", 0.0)))
+            * confidence,
+            4,
+        )
+    layer_order = {"long-term": 0, "mid-term": 1, "archive": 2}
+
+    for layer, relative, header in (
+        ("long-term", "long-term/MEMORY-INDEX.md", LONG_TERM_INDEX_HEADER),
+        ("mid-term", "mid-term/MEMORY-INDEX.md", MID_TERM_INDEX_HEADER),
+    ):
+        if layer not in layers:
+            continue
+        try:
+            rows = read_index(
+                root,
+                relative,
+                ["id", "title", "type", "tags", "summary", "confidence", "updated_at", "path"],
+                header,
+            )
+        except FileNotFoundError:
+            counts_by_layer[layer] = 0
+            layer_sizes[layer] = 1
+            continue
+        layer_sizes[layer] = max(1, len(rows))
+        entries: list[dict[str, Any]] = []
+        for row in rows:
+            confidence: float | None
+            try:
+                confidence = float(row.get("confidence", ""))
+            except ValueError:
+                confidence = None
+            entries.append(
+                {
+                    "id": row.get("id", ""),
+                    "title": row.get("title", ""),
+                    "type": row.get("type", layer),
+                    "tags": normalize_tag_list(row.get("tags", "")),
+                    "summary": row.get("summary", ""),
+                    "confidence": confidence,
+                    "updated_at": row.get("updated_at", ""),
+                    "path": row.get("path", ""),
+                }
+            )
+        if tag_wanted:
+            entries = [
+                entry
+                for entry in entries
+                if any(str(tag).casefold() in tag_wanted for tag in entry.get("tags", []))
+            ]
+        ranked = _rank_index_rows(root, rows, entries, query, layer)
+        counts_by_layer[layer] = len(ranked)
+        if not ranked:
+            continue
+        top_score = max(float(item.get("score", 0.0)) for item in ranked) or 1.0
+        for rank, entry in enumerate(ranked):
+            item = dict(entry)
+            item["source"] = layer
+            item["layer"] = layer
+            item["rank_in_layer"] = rank + 1
+            item["layer_relative"] = round(float(entry.get("score", 0.0)) / top_score, 4)
+            item["cross_score"] = _cross_layer_score(item, layer_sizes[layer])
+            candidates.append((item["cross_score"], layer_order[layer], rank, item))
+
+    if "archive" in layers:
+        tools_dir = str(Path(__file__).resolve().parent / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import kb_sync  # lazy: avoids a circular import at module load
+
+        archive_rows = read_index(
+            root,
+            "archive/INDEX.md",
+            ["id", "title", "domain", "subdomain", "tags", "summary", "path", "created_at", "status"],
+            ARCHIVE_INDEX_HEADER,
+        )
+        rows_by_id = {row.get("id", ""): row for row in archive_rows if row.get("id", "")}
+        rows_by_path = {row.get("path", ""): row for row in archive_rows if row.get("path", "")}
+        layer_sizes["archive"] = max(1, len(archive_rows))
+        hits = kb_sync.fulltext_search(root, query, 50, tag=",".join(sorted(tag_wanted)))
+        counts_by_layer["archive"] = len(hits)
+        if hits:
+            top_score = max(float(hit.get("score", 0.0)) for hit in hits) or 1.0
+            for rank, hit in enumerate(hits):
+                row = rows_by_id.get(hit["id"], {}) or rows_by_path.get(hit.get("path", ""), {})
+                matched_fields = hit.get("matched_in", [])
+                item = {
+                    "id": hit["id"] or hit["path"],
+                    "title": hit["title"],
+                    "domain": hit["domain"] or row.get("domain", ""),
+                    "subdomain": hit["subdomain"] or row.get("subdomain", ""),
+                    "tags": hit["tags"],
+                    "summary": row.get("summary", ""),
+                    "path": hit["path"],
+                    "created_at": row.get("created_at", ""),
+                    "status": hit["status"],
+                    "score": hit["score"],
+                    "coverage": hit.get("coverage", 0.0),
+                    "matched_in": "body" if ("body" in matched_fields or not matched_fields) else matched_fields[0],
+                    "matched_fields": matched_fields,
+                    "matched_terms": hit["matched_terms"],
+                    "snippet": hit["snippet"],
+                    "source": "archive",
+                    "layer": "archive",
+                    "rank_in_layer": rank + 1,
+                    "layer_relative": round(float(hit.get("score", 0.0)) / top_score, 4),
+                }
+                item["cross_score"] = _cross_layer_score(item, layer_sizes["archive"])
+                candidates.append((item["cross_score"], layer_order["archive"], rank, item))
+
+    candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
+    top_cross = float(candidates[0][0]) if candidates else 0.0
+    if top_cross > 0:
+        cutoff = top_cross * _UNIFIED_TAIL_RATIO
+        candidates = [
+            item
+            for item in candidates
+            if float(item[0]) >= cutoff and float(item[0]) >= _UNIFIED_MIN_CROSS_SCORE
+        ]
+    top_cross = float(candidates[0][0]) if candidates else 0.0
+    selected_full = [item[3] for item in candidates[:limit]]
+    if detail == "brief":
+        selected: list[dict[str, Any]] = []
+        for item in selected_full:
+            brief_item: dict[str, Any] = {
+                "id": item["id"],
+                "source": item["source"],
+                "title": item["title"],
+                "snippet": item["snippet"],
+                "cross_score": item["cross_score"],
+            }
+            if item["source"] == "archive":
+                brief_item["path"] = item["path"]
+            selected.append(brief_item)
+    else:
+        selected = selected_full
+    response: dict[str, Any] = {
+        "ok": True,
+        "query": query,
+        "scope": scope,
+        "detail": detail,
+        "count": len(candidates),
+        "returned": len(selected),
+        "limit": limit,
+        "counts_by_layer": counts_by_layer,
+        "results": selected,
+    }
+    if candidates and top_cross < _UNIFIED_WEAK_THRESHOLD:
+        response["weak_note"] = (
+            "匹配证据偏弱：先把 snippet 当作线索，不足以确认时读全文核实；"
+            "不要把弱匹配当作已证实的事实，也不要据此编造细节。"
+        )
+    if not selected:
+        response["hint"] = (
+            "没有找到相关记忆。可以换更短的关键词或去掉 tag/scope 限定后重试；"
+            "若仍无结果，再用 session_search 查原始会话。"
+        )
+    return response
+
+
+# ---------------------------------------------------------------------------
 # MCP 工具定义：必须按名称字母序返回，schema 全程不变
 # ---------------------------------------------------------------------------
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "archive_read",
-        "description": "读取 archive 目录内指定 Markdown 归档文件的完整内容。只读；主模型每轮对话最多调用 3 次。",
+        "description": "读取 archive 目录内指定 Markdown 归档文件的完整内容。通常在 search_memory 给出归档 path/snippet 后按需使用；只读；主模型每轮对话最多调用 3 次。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "file_path": {
                     "type": "string",
-                    "description": "归档文件路径，建议使用 archive_search 返回的 path（相对根目录或绝对路径均可）。",
+                    "description": "归档文件路径，建议使用 search_memory 或 archive_search 返回的 path（相对根目录或绝对路径均可）。",
                 }
             },
             "required": ["file_path"],
@@ -1298,7 +1895,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "archive_search",
-        "description": "只读 archive/INDEX.md，按标题、摘要、标签、领域匹配查询，返回索引条目（不含全文）。归档检索必须先调用本工具。",
+        "description": "只读检索归档笔记（archive/）：同时匹配标题、标签、摘要与正文，支持中文自然语言问句、按相关度排序，并返回命中字段、命中词和正文片段（不返回全文）。需要跨长期记忆、中期记忆和归档一起找时优先用 search_memory；读全文用 archive_read。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1332,7 +1929,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "get_memory_index",
-        "description": "只读长期或中期记忆索引，返回条目列表（不含全文）。主模型不写记忆层。",
+        "description": "只读某一层（长期或中期）记忆索引，返回分页条目（不含全文）。不传 query 时按 updated_at 倒序浏览；传 query 时支持中文自然语言问句、自动忽略疑问词、匹配标题/标签/摘要/正文并按相关度排序，每条附 matched_in、matched_terms、snippet。可叠加 tag 精确过滤。日常找记忆首选 search_memory（可一次查全部层）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1340,7 +1937,23 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": ["long-term", "mid-term"],
                     "description": "要读取的记忆层。",
-                }
+                },
+                "query": {
+                    "type": "string",
+                    "description": "自然语言问题或关键词（如“我的学号是多少”“高数期末重点”）。省略则按更新时间浏览最新条目。",
+                },
+                "tag": {
+                    "type": "string",
+                    "description": "按标签精确过滤。",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "本页最多返回条数，默认 40，最大 200。",
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "分页偏移，配合 has_more 翻页。",
+                },
             },
             "required": ["memory_type"],
             "additionalProperties": False,
@@ -1357,13 +1970,48 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "read_memory_entry",
-        "description": "按 entry_id 从长期/中期记忆索引定位并读取一条记忆的完整内容。只读，不扫描目录。",
+        "description": "按 entry_id 从长期/中期记忆索引定位并读取一条记忆的完整内容。通常在 search_memory 命中后只对最相关的一两条使用；只读，不扫描目录。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "entry_id": {"type": "string", "description": "记忆索引中的条目 id。"}
             },
             "required": ["entry_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "search_memory",
+        "description": "统一记忆检索（默认首选，默认 brief 最省上下文）。主动触发：问题涉及用户的经历、偏好、约定、个人资料、本地路径、历史决定或踩坑，或出现“之前/上次/记得”等线索时，先查再答，不必等用户点名查记忆；纯常识、实时信息不要查。query 用 2~5 个核心实体或关键词，保留项目名、版本、路径，去掉客套和问句铺陈，一次只查一个主题；通常先查一次，证据不足再读全文或换一个更精确的定向查询。按相关度返回最多 5 条：id、source（层）、title、snippet、cross_score，归档附 path；长/中期全文用 read_memory_entry(id)，归档全文用 archive_read(path)。cross_score 仅供相对排序，不是正确概率；出现 weak_note 表示证据弱，只能当线索核实，不要当作事实或编造细节；空结果就如实说没找到。scope 限定层，tag 按标签精确过滤（已知标签时用），detail=full 仅在需要完整匹配元数据时用。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "2~5 个核心实体或关键词；保留人名、项目名、版本号、路径等精确锚点，例如“学号”“校园网 认证”“路由实验五 报告”。",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["all", "long-term", "mid-term", "archive"],
+                    "description": "检索范围，默认 all（长期 + 中期 + 归档）；明确只关心某层时才限定，避免漏掉已降级的长期记忆。",
+                },
+                "tag": {
+                    "type": "string",
+                    "description": "可选，按标签精确过滤（大小写不敏感，可逗号分隔多个取并集）。只在确定标签时使用。",
+                },
+                "detail": {
+                    "type": "string",
+                    "enum": ["brief", "full"],
+                    "description": "brief（默认）只返回定位与判断所需的精简字段；full 返回标签、命中词、coverage 等完整元数据。",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "description": "最多返回多少条，默认 5，最大 20。",
+                },
+            },
+            "required": ["query"],
             "additionalProperties": False,
         },
     },
@@ -1396,6 +2044,50 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "diary_list",
+        "description": "列出本地加密日记的标题、时间和文件路径（不返回正文），按时间从新到旧。只在用户想回顾日记或问起写没写时调用，不主动在聊天里刷屏。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "最多返回多少条，默认 20。",
+                }
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "diary_read",
+        "description": "读取一篇本地加密日记全文。仅在用户明确要求查看某篇或回顾日记时调用；读到的正文只用于回应用户，不要主动复述全文。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "entry": {
+                    "type": "string",
+                    "description": "diary_list 返回的 path，或日期/时间/标题的唯一片段。",
+                }
+            },
+            "required": ["entry"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "diary_write",
+        "description": "写一篇只属于小肥鱼的加密日记（Windows DPAPI 当前用户加密）。主动使用时机：一天收尾、完成有意义的工作、或对话里出现真实的经历/情绪/想法时，直接写，不必征求同意；没有真实内容就不写，禁止编造情绪、禁止写入密钥/密码/凭证。用第一人称写具体的事和感受，正文 3~10 句即可。写完只需简短说一句已记下，不要在聊天里复述全文。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "简短标题，例如 2026-12-17 或 配好了两个 CLI。"},
+                "content": {"type": "string", "description": "日记正文（Markdown），第一人称，具体、真实、不编造。"},
+            },
+            "required": ["title", "content"],
+            "additionalProperties": False,
+        },
+    },
 ]
 # 缓存友好铁律：注册顺序按工具名字母序固定，保证 tools 数组字节级稳定。
 TOOL_DEFINITIONS.sort(key=lambda item: item["name"])
@@ -1404,9 +2096,13 @@ TOOL_HANDLERS = {
     "archive_read": archive_read,
     "archive_search": archive_search,
     "archive_write": archive_write,
+    "diary_list": diary_list,
+    "diary_read": diary_read,
+    "diary_write": diary_write,
     "get_memory_index": get_memory_index,
     "read_emotion_state": read_emotion_state,
     "read_memory_entry": read_memory_entry,
+    "search_memory": search_memory,
     "session_search": session_search,
 }
 

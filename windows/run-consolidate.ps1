@@ -2,7 +2,7 @@
 # run-consolidate.ps1
 #
 # 作用：Windows 任务计划的统一入口。找到 Python，调用 consolidate_memory.py，
-#       把 stdout/stderr 追加到 logs\task-stdout.log，返回脚本退出码。
+#       把 stdout/stderr 写入本次运行专属的 logs\task-consolidate-*.log，返回脚本退出码。
 #
 # 设计意图：
 #   - 任务计划只依赖 PowerShell，不依赖 PATH 里的 python；
@@ -20,6 +20,26 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# 先建日志并落一条 BOOT，保证“PowerShell 起来了但后面失败”也能留下证据。
+# 每次运行使用独立日志文件（见下方 $taskLog）：consolidate 的 daily / session-flush
+# 与 produce 可能同时触发，过去共用 logs\task-stdout.log 会互相占用导致 exit 1。
+$logDir = Join-Path $Root 'logs'
+if (-not (Test-Path -LiteralPath $logDir)) {
+    New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+}
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$taskLog = Join-Path $logDir ("task-consolidate-{0}-{1}-{2}.log" -f $Reason, $stamp, $PID)
+"[{0}] BOOT reason={1} root={2} pid={3}" -f (Get-Date -Format o), $Reason, $Root, $PID |
+    Out-File -LiteralPath $taskLog -Append -Encoding utf8
+
+trap {
+    try {
+        "[{0}] FATAL: {1}" -f (Get-Date -Format o), $_.Exception.Message |
+            Out-File -LiteralPath $taskLog -Append -Encoding utf8
+    } catch {}
+    exit 1
+}
 
 function Test-PythonHealth {
     # 只检查“存在”不够：2026-11-05 的事故后 Python311 的 Lib 里
@@ -52,12 +72,6 @@ function Resolve-Python {
     }
     return $null
 }
-
-$logDir = Join-Path $Root 'logs'
-if (-not (Test-Path -LiteralPath $logDir)) {
-    New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-}
-$taskLog = Join-Path $logDir 'task-stdout.log'
 
 $pythonPath = Resolve-Python -Explicit $Python
 if (-not $pythonPath) {
