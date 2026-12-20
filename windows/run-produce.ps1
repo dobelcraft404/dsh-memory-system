@@ -2,7 +2,8 @@
 # run-produce.ps1
 #
 # 作用：Windows 任务计划入口。找到健康的 Python，调用 produce_short_term.py，
-#       把新增会话消息提炼成 short-term/*.md。
+#       把新增会话消息提炼成 short-term/*.md；stdout/stderr 写入本次运行专属的
+#       logs\task-produce-*.log（不再与其他任务争用 task-stdout.log）。
 #
 # 与 run-consolidate.ps1 的区别：本脚本不做 6 小时幂等（生产者在脚本内部按
 # “每个会话的 max_seq”去重），没有新消息时一个模型请求都不发；计划任务每 3 小时跑一次。
@@ -50,7 +51,8 @@ $logDir = Join-Path $Root 'logs'
 if (-not (Test-Path -LiteralPath $logDir)) {
     New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 }
-$taskLog = Join-Path $logDir 'task-stdout.log'
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$taskLog = Join-Path $logDir ("task-produce-{0}-{1}.log" -f $stamp, $PID)
 
 $pythonPath = Resolve-Python -Explicit $Python
 if (-not $pythonPath) {

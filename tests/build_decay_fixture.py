@@ -46,7 +46,7 @@ def entry_text(
 
 
 def main(argv: list[str]) -> int:
-    root = Path(argv[1] if len(argv) > 1 else r"D:\dsh-memory-system\tests\tmp-decay")
+    root = Path(argv[1] if len(argv) > 1 else Path(__file__).resolve().parent / "tmp-decay")
     now = datetime(2026, 11, 5, 13, 10, 0, tzinfo=timezone(timedelta(hours=8)))
 
     for relative in ("long-term/entries", "mid-term/entries", "short-term", "archive/inbox", "state"):

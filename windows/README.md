@@ -1,6 +1,6 @@
 # Windows 任务计划（systemd timer 的等价物）
 
-本机 Windows 11 没有可用的 systemd 用户实例（WSL 的 `systemctl --user` 返回 `offline`），所以用任务计划实现同样的四个触发：
+本机 Windows 11 没有可用的 systemd 用户实例（WSL 的 `systemctl --user` 返回 `offline`），所以用任务计划实现同样的触发。前四个由 `register-tasks.ps1` 注册，第五个归档同步任务由 `register-kb-sync-task.ps1` 单独注册：
 
 | 任务 | 触发 | 对应 systemd timer / 说明 |
 | --- | --- | --- |
@@ -8,11 +8,14 @@
 | `DSH-Memory-SessionFlush` | 登录 5 分钟后；之后每小时检查 | `memory-session-flush.timer`；同样受 6 小时幂等约束 |
 | `DSH-Memory-Produce` | 每 3 小时 | 新增任务：读取 DSH 会话 → flash 提炼 → `short-term/`；按会话 `max_seq` 去重，**没有新消息时一个模型请求都不发** |
 | `DSH-Memory-Backup` | 每天 03:40；随机延迟 0~10 分钟 | 新增任务：`robocopy /E /XO` 增量备份到 `F:\dsh-memory-backup`，从不删除目标文件 |
+| `DSH-Memory-KbSync`（可选兜底，**未注册**） | 每 30 分钟（`Once` 起算，重复 3650 天；`StartWhenAvailable`） | 日常自动同步已改由 Obsidian 本地插件 `KB Auto Sync` 按保存事件触发；此计划任务只在不想用插件时手动注册，二者不要同时启用 |
 
 ## 注册
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\dsh-memory-system\windows\register-tasks.ps1
+# 归档同步任务（单独注册，可重复运行 -Force 覆盖）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\dsh-memory-system\windows\register-kb-sync-task.ps1 -Root D:\dsh-memory-system
 ```
 
 可选参数：
@@ -84,7 +87,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\dsh-memory-system\win
 Get-ScheduledTask -TaskName 'DSH-Memory-*' | Format-Table TaskName, State
 Get-ScheduledTaskInfo -TaskName 'DSH-Memory-Produce'
 Start-ScheduledTask -TaskName 'DSH-Memory-Produce'
-Get-Content D:\dsh-memory-system\logs\task-stdout.log -Tail 50
+# 2026-12-17 起每次运行写独立日志（不再共用 task-stdout.log，避免并发占用导致 exit 1）：
+Get-ChildItem D:\dsh-memory-system\logs\task-consolidate-*.log | Sort-Object LastWriteTime | Select-Object -Last 2 | Get-Content -Tail 30
+Get-ChildItem D:\dsh-memory-system\logs\task-produce-*.log | Sort-Object LastWriteTime | Select-Object -Last 2 | Get-Content -Tail 30
+Get-ChildItem D:\dsh-memory-system\logs\task-kb-sync-*.log -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 2 | Get-Content -Tail 30
+Get-Content D:\dsh-memory-system\logs\launcher.log -Tail 20
 Get-Content D:\dsh-memory-system\logs\consolidate.log -Tail 50
 Get-Content D:\dsh-memory-system\logs\producer.log -Tail 50
 Get-Content D:\dsh-memory-system\logs\backup.log -Tail 30
@@ -109,9 +116,17 @@ Consolidate 与 SessionFlush 可能在同一时间段触发（例如 03:00 每�
 
 Produce 不复用这个 6 小时闸门，而是按“每个会话的 `max_seq` + 已写入命题哈希”去重：没有新消息的会话在解压后比对 `seq` 就跳过，**不会发起任何模型请求**；日志最后一行会打印“模型调用 N 次”，空跑时 N=0，可直接当作用电量证明。3 小时的节奏是为了避免把同一段对话切成多批、产出大量近义条目。
 
+## 归档同步（kb_sync）与日志并发修复
+
+- **知识库融合**：Obsidian vault 根 = `D:\dsh-memory-system`；`archive/` 可编辑，其它生成层在 `.obsidian/app.json` 中被忽略。新建笔记默认落 `archive/inbox/`。自动同步由 `.obsidian/plugins/kb-auto-sync` 本地插件完成：监听 `archive/` 新建/修正/重命名/删除，停 2 秒后调用 `windows/run-kb-sync.ps1` → `tools/kb_sync.py --apply --quiet`（增量，无变化不写）；Obsidian 启动时补同步，命令面板可手动「立即同步归档索引」，状态在 `state/kb_auto_sync_status.json`。也可随时手动 `python -X utf8 tools\kb_sync.py --apply`。
+- **只写必要字段**：`tools/kb_sync.py` 保留正文和未知 Properties，只规范化 `id/title/domain/subdomain/tags/summary/created_at/status`；支持 Obsidian 的 YAML 块列表 tags。同步前先干跑，`--check` 可做巡检（0 一致 / 1 漂移 / 2 错误）。
+- **日志并发修复（2026-12-17）**：`run-consolidate.ps1` 与 `run-produce.ps1` 原先都以 `Out-File -Append` 写同一个 `logs\task-stdout.log`，同一时刻触发时会因文件被占用抛异常并 exit 1（历史 launcher.log 中数十次 FATAL）。现每次运行写独立文件：`task-consolidate-<reason>-<时间>-<pid>.log`、`task-produce-<时间>-<pid>.log`、`task-kb-sync-<时间>-<pid>.log`（kb_sync 成功且无输出时不建日志）。旧 `task-stdout.log` 保留为历史，不再追加。2026-12-17 用桩脚本并发实测 consolidate/produce 同时触发均 exit 0 且日志独立。
+- **PowerShell 编码注意**：两个旧脚本含中文，必须保持 UTF-8 **带 BOM**（Windows PowerShell 5.1 对无 BOM 文件按 ANSI 解析会报字符串未终止）；`run-kb-sync.ps1`、`register-kb-sync-task.ps1` 为纯 ASCII，无此问题。
+- **回滚**：kb_sync 的每次 `--apply` 改动都在 `backups/kb_sync/<时间戳>/` 留有旧 INDEX、旧 manifest、被改笔记原文（可用普通复制手工恢复；恢复后重跑 apply 会重新对齐）。自动同步回滚：在 Obsidian 设置 → 第三方插件关闭 KB Auto Sync，或从 `.obsidian/community-plugins.json` 移除 `kb-auto-sync`，重启 Obsidian；彻底移除可删除 `.obsidian/plugins/kb-auto-sync/`。若曾注册兜底任务：`Unregister-ScheduledTask -TaskName 'DSH-Memory-KbSync' -Confirm:$false`（只删任务不动数据）。
+
 ## 已知限制
 
 - 任务计划不会在系统休眠时唤醒机器；`StartWhenAvailable` 只保证“下次有机会时补跑”。
 - 如果公司策略禁止用户级任务计划，需要改用管理员注册或 Windows 服务；本脚本不自动提权。
-- 日志只追加不轮转；长期运行请自行清理 `logs\*.log`，或后续加轮转脚本。
+- 新任务日志每次运行独立文件、不自动轮转（consolidate/produce 每次运行都会有日志）；长期运行请按时间清理 `logs\task-*.log`，或后续加轮转脚本。`task-kb-sync-*.log` 仅在失败或有输出时生成。
 - 备份只覆盖记忆系统与 profile 配置，不包含 `~/.dsh/sessions`（体积大且含隐私）。

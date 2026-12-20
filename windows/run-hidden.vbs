@@ -10,7 +10,7 @@ Option Explicit
 ' 调用约定：
 '   wscript.exe //B //Nologo run-hidden.vbs <工作目录> <可执行文件> [参数...]
 
-Dim sh, i, cmd, cwd, code
+Dim sh, i, cmd, cwd, code, fso, logFile, logPath
 Set sh = CreateObject("WScript.Shell")
 
 If WScript.Arguments.Count < 2 Then
@@ -29,6 +29,17 @@ If cwd <> "" Then
 End If
 
 code = sh.Run(cmd, 0, True)
+If code <> 0 Then
+    ' 任务计划只显示 Last Run Result；非零时补一条启动器日志，避免“失败了却没有痕迹”。
+    On Error Resume Next
+    logPath = "D:\dsh-memory-system\logs\launcher.log"
+    If cwd <> "" Then logPath = cwd & "\logs\launcher.log"
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    Set logFile = fso.OpenTextFile(logPath, 8, True)
+    logFile.WriteLine Now & " exit=" & code & " cmd=" & cmd
+    logFile.Close
+    On Error GoTo 0
+End If
 WScript.Quit code
 
 Function Quote(s)
